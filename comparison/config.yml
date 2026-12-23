@@ -1,0 +1,60 @@
+# Method comparison settings. Relative paths are from the repository root.
+
+# TDAC result whose loci and traits every method uses: a trait_correspondence()
+# result (pick the decomposition with `target`, its key in run_info$keys) or a
+# single decompose_trait() result.
+result: "~/Library/CloudStorage/OneDrive-UniversityofBristol/054 - Trait Decomposition/analyses/results/rerun_beb0059/D_t2d_metabolic.rds"
+target: T2D
+
+output_dir: comparison/output
+external_dir: comparison/external
+
+# Summary-statistic input (add_sumstats_input()). The GPMap covers studies with a
+# fine-mapped signal in a locus's LD block; OpenGWAS fills the rest (needs
+# OPENGWAS_JWT in the environment or ~/.Renviron). Cells still missing are 0.
+sumstats:
+  opengwas: true
+  fill_zero: true
+  map_effect_allele: second
+
+# Benchmarks. Leave saved_matches empty to match the variants to the loci by LD
+# through the GPMap API; or give a CSV of saved matches (rsid or rsid_current,
+# snp_id, ld_r), e.g. analyses/results/missing_se/suzuki_snv_match.csv.
+benchmarks:
+  suzuki2024:
+    saved_matches: ""
+  smith2024:
+    ancestry: MultiAncestry
+min_r2: 0.8
+
+# Seeds for each arm, unless the arm sets its own; cores for TDAC's refits.
+seeds: [1, 2, 3, 4, 5]
+cores: 4
+
+# Each arm is one method on one input (and optionally one trait panel).
+# Panels: `suzuki37` keeps the background traits that are Suzuki et al.'s 37
+# clustering traits (as mapped in inst/extdata/suzuki2024/trait_map.csv).
+arms:
+  # TDAC and its input ablation (the same EBMF on summary statistics)
+  - {name: tdac_coloc, method: tdac, input: coloc, seeds: [1, 2, 3]}
+  - {name: tdac_sumstats, method: tdac, input: sumstats, seeds: [1, 2, 3]}
+  # Existing methods on their usual input, and bNMF on TDAC's input
+  - {name: bnmf_sumstats, method: bnmf, input: sumstats, settings: {n_reps: 25}}
+  - {name: bnmf_coloc, method: bnmf, input: coloc, settings: {n_reps: 25}}
+  # GFA's own kmax is twice the number of traits; 100 matches TDAC's greedy Kmax
+  - {name: gfa_sumstats, method: gfa, input: sumstats, settings: {R: pt, kmax: 100}}
+  # bNMF with TDAC's asinh compression: extreme z-scores otherwise dominate its squared-error fit
+  - {name: bnmf_sumstats_asinh, method: bnmf, input: sumstats, settings: {n_reps: 25, compress_scale: 5}}
+  - {name: bnmf_coloc_asinh, method: bnmf, input: coloc, settings: {n_reps: 25, compress_scale: 5}}
+  # Published approaches on their own trait panel
+  - {name: bnmf_suzuki37, method: bnmf, input: sumstats, panel: suzuki37, settings: {n_reps: 25}}
+  - {name: kmeans8_suzuki37, method: kmeans, input: sumstats, panel: suzuki37, settings: {k: 8}}
+  # Hard clustering and a phenome-wide decomposition baseline
+  - {name: kmeans_coloc, method: kmeans, input: coloc, settings: {k: auto}}
+  - {name: kmeans_sumstats, method: kmeans, input: sumstats, settings: {k: auto}}
+  - {name: hclust_coloc, method: hclust, input: coloc, settings: {k: auto}}
+  - {name: hclust_sumstats, method: hclust, input: sumstats, settings: {k: auto}}
+  - {name: louvain_coloc, method: louvain, input: coloc}
+  - {name: louvain_sumstats, method: louvain, input: sumstats}
+  - {name: tsvd_coloc, method: tsvd, input: coloc, settings: {k: 20}}
+  - {name: tsvd_sumstats, method: tsvd, input: sumstats, settings: {k: 20}}
