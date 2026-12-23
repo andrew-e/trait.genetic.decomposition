@@ -1,1 +1,11 @@
 ^\.github$
+^LICENSE\.md$
+^README\.md$
+^article$
+^comparison$
+^runs$
+^scripts$
+^data-raw$
+^vignettes$
+^.*\.Rproj$
+^\.Rproj\.user$
