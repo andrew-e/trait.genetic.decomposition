@@ -1,0 +1,178 @@
+---
+title: "Method comparison on the T2D loci"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  output_dir: "output"
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, fig.align = "center")
+library(dplyr)
+library(ggplot2)
+out <- params$output_dir
+if (!grepl("^/", out)) out <- file.path(knitr::current_input(dir = TRUE) |> dirname(), out)
+scores <- file.path(out, "scores")
+read_or_null <- function(f) {
+  p <- file.path(scores, f)
+  if (file.exists(p)) utils::read.csv(p, stringsAsFactors = FALSE) else NULL
+}
+summary_tbl <- read_or_null("summary.csv")
+enrichment <- read_or_null("enrichment.csv")
+stability <- read_or_null("stability.csv")
+inputs <- if (file.exists(file.path(out, "inputs.rds"))) readRDS(file.path(out, "inputs.rds")) else NULL
+benchmarks <- if (file.exists(file.path(out, "benchmarks.rds"))) readRDS(file.path(out, "benchmarks.rds")) else NULL
+if (is.null(summary_tbl)) stop("No scores in ", scores, ": run comparison/03_score.R first")
+hard_methods <- c("kmeans", "hclust", "louvain")
+fmt <- function(x, d = 2) ifelse(is.na(x), "", formatC(x, format = "f", digits = d))
+```
+
+## Inputs
+
+```{r inputs}
+if (!is.null(inputs)) {
+  cat("Target:", inputs$target$name, "-", nrow(inputs$loci), "loci x", nrow(inputs$traits), "background traits.\n\n")
+  m <- inputs$meta$sumstats
+  if (!is.null(m)) {
+    knitr::kable(data.frame(
+      source = names(m$cells), cells = as.integer(m$cells)
+    ), caption = sprintf(
+      "Summary-statistic input cells by source. Sign concordance with the colocalisation input (|z| > 3): GPMap %s, OpenGWAS %s.",
+      fmt(m$sign_concordance_gpmap, 3), fmt(m$sign_concordance_opengwas, 3)
+    ))
+  }
+}
+```
+
+```{r benchmarks}
+if (!is.null(benchmarks)) {
+  knitr::kable(do.call(rbind, lapply(benchmarks, function(b) {
+    data.frame(
+      benchmark = b$name, type = b$type, clusters = length(unique(b$variants$cluster)),
+      variants = length(unique(b$variants$rsid)),
+      matched = length(unique(b$matches$rsid[!is.na(b$matches$snp_id)])),
+      loci = length(unique(b$matches$snp_id[!is.na(b$matches$snp_id)]))
+    )
+  })), caption = "Benchmark variants matched to the comparison's loci (r^2 >= 0.8).")
+}
+```
+
+## Comparison
+
+Means over seeds for each arm. *Assigned*: share of the loci in any program.
+*Per locus*: mean programs per assigned locus. *Enriched*: programs enriched
+for a cluster (q <= 0.05). *Recovered*: clusters with an enriched program.
+*Fold* and *cosine*: mean over clusters of the best fold enrichment and the
+best profile cosine. *ARI*: adjusted Rand index with the benchmark's labels.
+*Multi-cluster*: share of loci in two or more benchmark clusters for which at
+least two are recovered.
+
+```{r comparison, results = "asis"}
+by_arm <- summary_tbl |>
+  group_by(benchmark, arm, method, input, panel) |>
+  summarise(
+    seeds = n(),
+    programs = mean(n_programs), size = mean(median_size), assigned = mean(loci_assigned),
+    per_locus = mean(programs_per_assigned_locus, na.rm = TRUE),
+    enriched = mean(programs_enriched), recovered = mean(clusters_recovered), clusters = first(clusters),
+    fold = mean(mean_best_fold, na.rm = TRUE), cosine = mean(mean_best_cosine, na.rm = TRUE),
+    ari = mean(ari, na.rm = TRUE), multi = mean(multi_cluster_recall, na.rm = TRUE),
+    minutes = mean(seconds) / 60, .groups = "drop"
+  ) |>
+  arrange(benchmark, input, method)
+for (b in unique(by_arm$benchmark)) {
+  t <- by_arm[by_arm$benchmark == b, ]
+  cat(knitr::kable(data.frame(
+    arm = t$arm, seeds = t$seeds, programs = fmt(t$programs, 1), size = fmt(t$size, 1),
+    assigned = fmt(t$assigned), per_locus = fmt(t$per_locus), enriched = fmt(t$enriched, 1),
+    recovered = paste0(fmt(t$recovered, 1), " / ", t$clusters), fold = fmt(t$fold, 1),
+    cosine = fmt(t$cosine), ari = fmt(t$ari), multi = fmt(t$multi), minutes = fmt(t$minutes, 1)
+  ), caption = paste("Benchmark:", b)), sep = "\n")
+  cat("\n\n")
+}
+```
+
+## Stability across seeds
+
+```{r stability}
+if (!is.null(stability)) {
+  knitr::kable(stability |>
+    group_by(arm) |>
+    summarise(pairs = n(), profile_match = fmt(mean(profile_match, na.rm = TRUE)),
+              ari = fmt(mean(ari, na.rm = TRUE)), .groups = "drop"),
+    caption = "Mean over pairs of seeds: best-match cosine of trait profiles, and ARI of the loci's strongest-program labels.")
+}
+```
+
+## Programs against the Suzuki clusters
+
+```{r heatmap, fig.width = 10, fig.height = 7}
+if (!is.null(enrichment)) {
+  e <- enrichment |>
+    filter(benchmark == "suzuki2024", seed == 1, n_program > 0) |>
+    group_by(arm, program) |>
+    filter(any(q <= 0.05)) |>
+    ungroup() |>
+    mutate(fold = pmin(fold, 10), hit = q <= 0.05)
+  if (nrow(e) > 0) {
+    print(ggplot(e, aes(cluster, program, fill = fold)) +
+      geom_tile(colour = "white") +
+      geom_point(data = e[e$hit, ], shape = 8, size = 1) +
+      scale_fill_gradient(low = "white", high = "#b2182b", name = "Fold\n(capped 10)") +
+      facet_wrap(~arm, scales = "free_y") +
+      labs(x = NULL, y = NULL, title = "Programs enriched for a Suzuki cluster (seed 1; * q <= 0.05)") +
+      theme_minimal(base_size = 9) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1)))
+  }
+}
+```
+
+## Hard clustering
+
+Hard clustering asks a question the biology does not pose. A T2D locus can
+raise risk through more than one mechanism, for example through insulin
+secretion and through fat distribution, and most GWAS loci are associated
+with several traits [citation needed]. Giving each locus exactly one cluster
+forces such a locus into whichever mechanism dominates its profile: its other
+mechanism disappears, the cluster's profile becomes a mixture, and membership
+shifts with whichever traits happen to be measured. The number of clusters
+has to be fixed in advance or chosen by a heuristic. A soft decomposition
+(TDAC, bNMF, GFA) lets a locus belong to several programs, each to the extent
+the evidence supports. Non-overlapping benchmark clusters, such as Suzuki et
+al.'s, come from hard clustering themselves, so agreement with them on a
+partition index rewards methods that make the same assumption.
+
+```{r hard, results = "asis"}
+smith <- by_arm[grepl("^smith", by_arm$benchmark), ]
+suz <- by_arm[by_arm$benchmark == "suzuki2024", ]
+soft <- smith[!smith$method %in% hard_methods, ]
+hard <- smith[smith$method %in% hard_methods, ]
+n_multi <- if (nrow(smith) > 0) {
+  max(summary_tbl$multi_cluster_loci[grepl("^smith", summary_tbl$benchmark)], na.rm = TRUE)
+} else {
+  NA
+}
+range_txt <- function(x, percent = FALSE) {
+  x <- x[is.finite(x)]
+  if (length(x) == 0) return("[value needed]")
+  f <- if (percent) function(v) sprintf("%.0f%%", 100 * v) else function(v) fmt(v)
+  if (length(unique(round(x, 2))) == 1) return(f(x[1]))
+  return(paste0(f(min(x)), "-", f(max(x))))
+}
+tdac_row <- suz[suz$arm == "tdac_coloc", ]
+cat(
+  "Hard clustering assigns each locus to one cluster, so a locus that acts through two mechanisms ",
+  "must be placed in one of them. Of the loci matched to the Smith et al. clusters, ", n_multi,
+  " belong to two or more. Soft methods recovered at least two of a locus's clusters, through ",
+  "different programs, for ", range_txt(soft$multi, percent = TRUE), " of them; the hard methods (k-means, ",
+  "hierarchical clustering and Louvain communities) put each locus in one program and so recover ",
+  "at most one (observed: ", range_txt(hard$multi, percent = TRUE), "). ",
+  "TDAC placed an assigned locus in ", fmt(tdac_row$per_locus[1]), " programs on average. ",
+  "Agreement with the Suzuki et al. clusters, which are themselves non-overlapping, favours hard ",
+  "methods by construction: their adjusted Rand index was ", range_txt(suz$ari[suz$method %in% hard_methods]),
+  ", against ", range_txt(suz$ari[!suz$method %in% hard_methods]), " for the soft methods.\n",
+  sep = ""
+)
+```

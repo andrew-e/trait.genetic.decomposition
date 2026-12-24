@@ -1,0 +1,667 @@
+---
+title: "Investigation of multi-trait EBMF program correspondence"
+output:
+  rmarkdown::html_vignette:
+    includes:
+      in_header: investigation-wide.html
+vignette: >
+  %\VignetteIndexEntry{Investigation of multi-trait EBMF program correspondence}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+params:
+  api: "production"
+  trait_ids: ["c6d2e20f-6ece-d093-78ee-37534547c466", "1631", "1630", "1640"]
+  n_rep: 2
+  cores: 5
+  n_perm: 3000
+  mutual_best: false
+  remove_duplicates: true
+  auto_proxies: true
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  collapse = TRUE,
+  comment = "#>",
+  message = FALSE,
+  warning = FALSE,
+  eval = TRUE,
+  out.width = "100%",
+  fig.align = "center"
+)
+```
+
+```{r libraries}
+pkg_root <- if (file.exists("../DESCRIPTION")) ".." else "."
+# gpmapr: the installed package, or a development checkout named in GPMAPR_PATH
+if (nzchar(Sys.getenv("GPMAPR_PATH"))) {
+  pkgload::load_all(Sys.getenv("GPMAPR_PATH"), export_all = FALSE, quiet = TRUE)
+}
+if (requireNamespace("devtools", quietly = TRUE)) {
+  devtools::load_all(pkg_root, quiet = TRUE)
+} else {
+  library(trait.genetic.decomposition)
+}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+```
+
+```{r trait-metadata, include=FALSE}
+trait_ids <- as.character(params$trait_ids)
+if (length(trait_ids) < 2) {
+  stop("At least two trait_ids are required for a multi-trait comparison")
+}
+select_api(params$api)
+# One call per trait, not the plural traits(): a GWAS upload's own numeric
+# database id (trait()$trait$id) is not its GUID, so a lookup keyed by `id`
+# silently drops upload rows. `trait_name` is set for both a public trait and
+# an upload (see gpmapr:::.decorate_gwas_upload()), so it is read directly against the
+# id each trait is actually looked up by everywhere else in this vignette.
+trait_name_map <- stats::setNames(
+  vapply(trait_ids, function(tid) {
+    nm <- trait(tid)$trait$trait_name
+    return(if (is.null(nm) || is.na(nm) || !nzchar(nm)) tid else nm)
+  }, character(1)),
+  trait_ids
+)
+```
+
+This vignette extends the single-trait investigation
+(`univariate-analysis-bmi.html`) to **multiple traits**, and asks one
+question: **which programs are shared between traits, which SNPs carry them,
+and do those SNPs push the traits the same way or opposite ways?**
+
+The default set runs this on real data with a strong, independently
+published prior to check against: the T2D GWAS upload from
+[Suzuki T2D](univariate-analysis-suzuki-t2d.html) (GUID
+`c6d2e20f-6ece-d093-78ee-37534547c466`), whose high/medium programs turned out
+unusually clean, alongside three more specific metabolic traits rather than
+BMI -- whose own background is dominated by dozens of body-size traits that
+move with it almost everywhere (see
+[Investigation of univariate analysis](univariate-analysis-bmi.html))
+and so needs more care than a first cross-trait check calls for. Every
+cross-trait pair of programs is scored, from however many traits are
+supplied: triglyceride levels (1631), HDL cholesterol (1630) and HbA1c (1640),
+each paired with T2D and with each other. Suzuki et al.'s own cluster profiles
+give concrete expectations to check the links against
+([Suzuki T2D, Part 5](univariate-analysis-suzuki-t2d.html)):
+
+- **Triglycerides** should link to T2D's Lipodystrophy and Metabolic syndrome
+  programs (P2, P6, P10, P24, P31, P35, P47 in the T2D-only fit) and be mostly
+  **concordant**, but with a possible **antagonistic** TM6SF2-type liver
+  locus -- the one place a single partner trait is expected to show both
+  directions at once.
+- **HDL cholesterol** should link to the same Lipodystrophy/Metabolic
+  syndrome programs, **antagonistically** (the T2D risk allele lowers HDL).
+- **HbA1c** should link to T2D's beta-cell and Residual glycaemic signal
+  instead -- a different part of the partition from the lipid traits, and the
+  only one of the three expected to touch T2D's glycaemic core directly.
+
+EBMF programs are discovered independently for each target trait, so each
+trait's architecture is described in its own terms first. Every cross-trait
+pair of programs is then asked two questions. **Same biology?** -- are the two
+programs driven by the same background traits in the same proportions
+(profile congruence of their trait loadings, `L_pm`)? **Same SNPs?** -- where
+the two traits carry the same fine-mapped loci, do the programs load on them
+alike (alignment of their SNP loadings, `F_pm`)? The answers are combined into
+high / medium / low tiers; high- and medium-tier pairs are **links**, and links
+are grouped into **multi-trait families**, each with the set of loci its
+programs claim. The **direction** of a link -- whether the alleles involved
+raise both traits or raise one and lower the other -- comes from the sign of
+the profile congruence and, where enough loci are shared, from `module_rg()`,
+the correlation of the traits' own allele effects.
+
+Traits are supplied as an array in `params$trait_ids`. We use
+`r paste0("**", unname(trait_name_map[trait_ids]), "** (trait id ", trait_ids, ")", collapse = ", ")`.
+
+```{r params}
+api <- params$api
+# Analysis settings come only from vignettes/_ebmf_settings.yml, the same file
+# the univariate study reads, plus this study's run settings; everything that
+# changes the results is in one gpmap_settings() list. Link cutoffs are the
+# defaults, which the multi-trait simulation study calibrates.
+settings <- gpmap_settings(
+  resolve_ebmf_settings(params),
+  n_rep = as.integer(params$n_rep),
+  n_perm = as.integer(params$n_perm),
+  mutual_best = isTRUE(params$mutual_best)
+)
+settings_signature <- ebmf_settings_signature(resolve_ebmf_settings(params))
+cores <- as.integer(params$cores)
+
+# Locals for the text.
+similarity_threshold <- settings$similarity_threshold
+similarity_q_threshold <- settings$similarity_q
+high_similarity_q <- settings$high_similarity_q
+high_connectedness <- settings$high_connectedness
+high_similarity_z <- settings$high_similarity_z
+min_effective_traits <- settings$min_effective_traits
+n_perm <- settings$n_perm
+mutual_best <- settings$mutual_best
+phi_high <- settings$phi_high
+phi_low <- settings$phi_low
+min_alignment <- settings$min_alignment
+min_eff_loci <- settings$min_eff_loci
+min_shared_loci_link <- settings$min_shared_loci
+fdr_threshold <- settings$fdr_threshold
+
+knitr::kable(
+  data.frame(
+    setting = c(
+      "api", "trait_ids", "cores", "remove_duplicates", "auto_proxies", names(settings)
+    ),
+    value = c(
+      api, paste(trait_ids, collapse = ", "), cores, isTRUE(params$remove_duplicates),
+      isTRUE(params$auto_proxies),
+      vapply(settings, function(x) paste(format(x), collapse = ", "), character(1))
+    ),
+    stringsAsFactors = FALSE
+  ),
+  caption = paste0(
+    "Active run parameters (gpmap_settings()). EBMF settings are from ",
+    "_ebmf_settings.yml (signature: ", settings_signature, ")."
+  ),
+  row.names = FALSE
+)
+
+knitr::kable(
+  data.frame(
+    trait_id = trait_ids,
+    trait_name = unname(trait_name_map[trait_ids]),
+    stringsAsFactors = FALSE
+  ),
+  caption = "Target traits compared",
+  row.names = FALSE
+)
+```
+
+## Step 1: Univariate EBMF per trait
+
+The whole analysis is one call, `trait_correspondence()`. It runs the
+single-trait pipeline independently for each target trait
+(`decompose_trait()`: EBMF with `run_univariate_clustering()`, then
+`summarise_ebmf_programs()`), keeps the programs of high or medium confidence
+(not low or single_trait), and extracts each program's posterior-mean SNP
+loadings (`F_pm`), lFSR and high-confidence SNP membership, sign-oriented to
+the target trait (see `extract_program_loadings()`). The steps below read its
+result.
+
+Each anchor trait's **proxy traits** are removed before fitting: other GWAS of
+the same measurement and, for T2D, diagnosis, treatment, family-history and
+complication traits that repeat the T2D row at every SNP. A proxy of the
+anchor is positive at almost every one of its SNPs after orientation, so it
+adds the same component to every SNP's profile and hides the programs that
+actually differ between SNPs (see [BMI](univariate-analysis-bmi.html) for what
+that costs).
+
+Most proxies come from GPMap itself (`proxies = TRUE`, `anchor_proxies()`): the
+anchor's **duplicate group** (other GWAS of the same measurement) and its
+**proxy group** (traits defined by it). The T2D upload is not a GPMap trait,
+so its proxies are those of GPMap's own T2D (`proxy_trait_id`, trait 114),
+together with trait 114 itself. A few traits GPMap does not group with the
+anchor are added by hand (`exclude_trait_ids`): the insulin traits, which
+GPMap files under type 1 diabetes, and the NMR "Total triglycerides levels".
+With `auto_proxies: false` the hand-curated lists this vignette used before
+are applied instead.
+
+The same lists are passed to the cross-trait comparison as
+`exclude_features`: a trait removed for either anchor is left out of every
+profile comparison involving that anchor, including the partner's fit, where
+it is an ordinary background trait. Without that, a TG duplicate sitting in
+the HDL fit could carry a TG ~ HDL profile match almost on its own.
+
+Only measurements of the anchor itself are removed. Related but different
+measurements are kept on purpose: NMR lipoprotein-subclass traits, apolipoprotein
+A1, glucose traits, and haemoglobin / red-cell traits (which run opposite to
+HbA1c and are what separates a red-cell route to HbA1c from a glycaemic one).
+The table after the fit shows, for each removed trait, how closely it tracks
+its anchor at the anchor's own loci.
+
+```{r proxy-traits}
+t2d_id <- "c6d2e20f-6ece-d093-78ee-37534547c466"
+# Traits GPMap does not group with the anchor, added by hand.
+added_proxies <- list(
+  "c6d2e20f-6ece-d093-78ee-37534547c466" = c(
+    "3333", # Treatment/medication code: insulin product
+    "4300", # Medication for cholesterol, blood pressure or diabetes: Insulin
+    "4403"  # Started insulin within one year diagnosis of diabetes
+  ),
+  "1631" = "2236" # Total triglycerides levels
+)
+# The hand-curated lists used before GPMap's proxy groups (auto_proxies: false).
+curated_proxies <- list(
+  "c6d2e20f-6ece-d093-78ee-37534547c466" = c(
+    "114", "2499", "2549", "2863", "3106", "4536", "1494", "3270", "4422",
+    "3333", "4300", "4403", "3428", "3779", "3580", "2814"
+  ),
+  "1631" = c("2617", "1490", "2236"),
+  "1630" = c("2612", "1485"),
+  "1640" = c("2611", "915")
+)
+auto_proxies <- isTRUE(params$auto_proxies)
+```
+
+```{r step1-run}
+x <- trait_correspondence(
+  trait_ids,
+  settings = settings,
+  proxies = auto_proxies,
+  proxy_trait_ids = if (auto_proxies) list("c6d2e20f-6ece-d093-78ee-37534547c466" = "114") else NULL,
+  exclude_trait_ids = if (auto_proxies) added_proxies else curated_proxies,
+  remove_duplicates = isTRUE(params$remove_duplicates),
+  cores = cores,
+  verbose = FALSE
+)
+x
+
+program_meta <- programs(x, tiers = NULL)
+knitr::kable(
+  program_meta |>
+    dplyr::group_by(trait_id, trait_name) |>
+    dplyr::summarise(
+      n_programs = dplyr::n(),
+      n_high = sum(confidence_tier == "high"),
+      n_medium = sum(confidence_tier == "medium"),
+      n_single_trait = sum(confidence_tier == "single_trait"),
+      n_kept_snps = sum(n_snps_filtered[confidence_tier %in% c("high", "medium")]),
+      .groups = "drop"
+    ),
+  caption = paste0(
+    "Per-trait EBMF programs by confidence tier; high- and medium-confidence ",
+    "programs are kept for the cross-trait comparison"
+  ),
+  row.names = FALSE
+)
+
+knitr::kable(
+  excluded(x) |>
+    dplyr::filter(source != "background_duplicate") |>
+    dplyr::mutate(
+      anchor = unname(trait_name_map[anchor_id]),
+      coverage = round(coverage, 2),
+      pct_same_sign = round(pct_same_sign),
+      r_z = round(r_z, 2),
+      note = ifelse(n_loci == 0, "not present: no effect", "")
+    ) |>
+    dplyr::select(anchor, source, trait_id, trait_name, n_loci, coverage, pct_same_sign, r_z, note),
+  caption = paste0(
+    "Proxy traits removed from each anchor's matrix before fitting, and left out of ",
+    "every profile comparison involving that anchor. `source` says where each came ",
+    "from (GPMap's duplicate or proxy group, the GPMap trait an upload measures, or ",
+    "added by hand). `coverage` is the share of the anchor's loci where it is ",
+    "observed, `pct_same_sign` the share with an effect in the same direction after ",
+    "orienting to the anchor's risk allele, and `r_z` the uncentred correlation of ",
+    "its oriented z-scores with the anchor's |z| (1 = the same effects up to scale). ",
+    "A true duplicate is near 100% and near 1; the higher its coverage, the more it ",
+    "would have distorted the fit."
+  ),
+  row.names = FALSE
+)
+```
+
+```{r step1-program-table, results='asis'}
+kept_programs <- programs(x)
+kept_programs <- dplyr::bind_rows(lapply(
+  split(kept_programs, kept_programs$trait_name),
+  order_programs_by_confidence
+))
+kable_confidence(
+  kept_programs |>
+    dplyr::transmute(
+      trait_name,
+      program = program_label,
+      confidence_tier = as.character(confidence_tier),
+      n_snps_filtered,
+      effective_n_traits = round(effective_n_traits, 2),
+      similarity_q = signif(similarity_q, 2),
+      similarity_z = round(similarity_z, 1),
+      connectedness = round(connectedness, 2),
+      mean_internal_similarity = round(mean_internal_similarity, 3),
+      factor_pve_pct = round(100 * factor_pve, 2)
+    ),
+  caption = paste0(
+    "High- and medium-confidence programs only (green high, orange medium), ",
+    "a program nested inside a larger one indented under it -- everything ",
+    "downstream uses these. The tier is set by `similarity_q` (are the ",
+    "program's SNPs more alike than random SNP sets of the same size? below ",
+    similarity_q_threshold, " to pass, below ", high_similarity_q, " for high), ",
+    "`connectedness` (share of member pairs with similarity >= ",
+    similarity_threshold, "; at least ", high_connectedness, " for high, or ",
+    "`similarity_z` at least ", high_similarity_z, ") and ",
+    "`effective_n_traits` (at least ", min_effective_traits, ", otherwise ",
+    "single_trait). `n_snps_filtered` is how many SNPs pass the program's ",
+    "lFSR/magnitude gate; `mean_internal_similarity` and `factor_pve_pct` (the ",
+    "share of matrix variance the factor explains) are descriptive. ",
+    "Low-confidence and single-trait programs are not shown -- see the ",
+    "univariate vignette for that diagnostic view."
+  )
+)
+```
+
+## Step 2: Common locus universe
+
+Programs are compared at the level of the **`coloc_group_id`** (the shared
+fine-mapped locus) rather than the exact `variant_id`, because each trait carries
+a single candidate SNP per coloc group. Two traits can only be matched where
+they were fine-mapped to the *same* signal, which is far stricter than
+positional overlap, so this universe bounds how much cross-trait evidence can
+exist before any statistic is applied.
+
+An uploaded GWAS numbers its coloc groups privately, so the T2D upload's loci
+are first translated onto GPMap's shared numbering through a locus bridge
+(the upload's own coloc record of each partner trait, then exact `variant_id`,
+then LD). `trait_correspondence()` builds those bridges and keeps every
+program locus on the shared numbering (`x$loci`).
+
+```{r step2-universe}
+knitr::kable(
+  x$traits |>
+    dplyr::transmute(trait_name, n_programs, n_loci_any = n_loci, n_high_conf_loci),
+  caption = "Candidate locus (coloc group) universe per trait (across valid programs)",
+  row.names = FALSE
+)
+knitr::kable(
+  x$trait_pairs |>
+    dplyr::transmute(trait_a = trait_name_a, trait_b = trait_name_b, n_loci_shared),
+  caption = paste0(
+    "Loci each pair of traits shares -- the most any two of their programs ",
+    "could be matched on."
+  ),
+  row.names = FALSE
+)
+shared_loci <- x$loci |>
+  dplyr::distinct(trait_id, locus) |>
+  dplyr::count(locus, name = "n_traits")
+knitr::kable(
+  data.frame(
+    n_loci_any = nrow(shared_loci),
+    n_loci_shared_by_traits = sum(shared_loci$n_traits > 1),
+    max_traits_per_locus = max(shared_loci$n_traits)
+  ),
+  caption = "Shared coloc-group universe across traits",
+  row.names = FALSE
+)
+```
+
+## Step 3: Tiers -- strength and direction
+
+Every cross-trait pair of programs is asked two questions: do the same
+background traits drive both programs (profile congruence, `phi_traits`), and
+do the same SNPs carry them (the locus measures)? What each measure checks is
+explained in
+[Multi-trait EBMF program correspondence](../article/multitrait-overview.html#what-each-measure-checks);
+here they are combined.
+
+`profile_strength` is **strong** when |φ| ≥ `r phi_high`, **moderate** when
+`r phi_low` ≤ |φ| < `r phi_high`, and **weak** otherwise. `locus_status` has
+three outcomes:
+
+| `locus_status` | rule | reading |
+|---|---|---|
+| **too_few_loci** | `n_loci_shared` < `r min_shared_loci_link` **or** `n_eff_loci` < `r min_eff_loci` | the loci cannot settle it either way |
+| **agree** | testable, `alignment` ≥ `r min_alignment` **and** `q_concordance` ≤ `r fdr_threshold` | the same SNPs carry both programs |
+| **disagree** | testable, but `alignment` or `q_concordance` fails | the shared SNPs do not carry both programs |
+
+The two are combined into a tier:
+
+| tier | profile_strength | locus_status | reading |
+|---|---|---|---|
+| **high** | strong | agree | same biology, carried by the same SNPs |
+| **medium** | strong | too_few_loci | same biology; too few shared loci to check the SNPs |
+| **medium** | moderate | agree | a slightly weaker profile match, confirmed by the SNPs |
+| **low** | strong | disagree | same background biology, but the shared SNPs do not carry it |
+| **low** | moderate | too_few_loci | a weaker profile match the loci cannot check |
+| **low** | weak | agree | **shared loci with different biology** -- typical of large pleiotropic loci that every lipid or glycaemic program touches |
+| **none** | anything else | | including a moderate profile whose loci disagree |
+
+High and medium pairs are **links** and form the families of Step 4. The
+default `phi_high` of 0.80 sits just below Tucker's "fair similarity" (0.85;
+Lorenzo-Seva & ten Berge, 2006): it was calibrated on genetic loadings, from
+replications of the same trait and simulations at the scale of uploaded GWAS
+(see the supplementary notes in `article/`). The cutoffs are parameters of
+this vignette (`phi_high`, `phi_low`, `min_shared_loci`, `min_eff_loci`,
+`min_alignment`, `fdr_threshold`).
+
+The **direction** of a link is the sign of `phi_traits`
+(`direction_profile`). `rg` (`module_rg()`) checks it with the two traits' own
+allele effects across the loci either program claims, calling a direction
+only when its bootstrap interval excludes 0; it needs at least 10 usable
+shared loci. `direction_check` compares the two: `agree`, `conflict` (worth
+inspecting) or `no call`. `rg` never changes a tier.
+
+| column | what it means |
+|---|---|
+| `tier`, `profile_strength`, `locus_status` | as above |
+| `phi_traits` | profile congruence, signed; its sign is the direction |
+| `n_eff_traits` | how many background traits effectively carry the profile agreement |
+| `top_traits` | the background traits carrying it, with their share (negative = works against φ's sign) |
+| `n_loci_shared`, `n_eff_loci` | shared high-confidence loci, and loci effectively carrying the locus score |
+| `alignment` | R² of the SNP loadings over the shared loci |
+| `comparability` | share of both programs' loading on the shared loci |
+| `q_concordance` | BH-adjusted permutation p-value of the locus concordance |
+| `direction_profile` | sign of `phi_traits` |
+| `rg`, `rg_ci`, `direction_check` | allele-effect correlation, its 95% bootstrap interval, and whether its direction agrees with `direction_profile` (links only) |
+
+For a pair involving the uploaded T2D GWAS, `rg` reads both traits' effects
+from the **upload's own coloc table**, where the partner trait's row in each
+upload coloc group sits at the upload's lead variant, so the two effects are at
+the same variant. `n_allele_mismatch` counts loci dropped because both traits
+had an effect there but not at a common variant.
+
+```{r step3-tiers, results='asis'}
+print(knitr::kable(
+  x$trait_pairs |>
+    dplyr::transmute(
+      trait_pair = paste(trait_name_a, "~", trait_name_b),
+      high = n_high, medium = n_medium, low = n_low, none = n_none
+    ),
+  caption = "Program pairs per trait pair, by tier. High and medium are links.",
+  row.names = FALSE
+))
+
+tiered <- links(x, tiers = c("high", "medium", "low"))
+if (nrow(tiered) > 0) {
+  print(kable_confidence(
+    tiered |>
+      dplyr::transmute(
+        program_a = label_a,
+        program_b = label_b,
+        tier, profile_strength,
+        phi_traits = round(phi_traits, 3),
+        n_eff_traits = round(n_eff_traits, 1),
+        top_traits,
+        locus_status,
+        n_loci_shared,
+        n_eff_loci = round(n_eff_loci, 1),
+        alignment = round(alignment, 3),
+        comparability = round(comparability, 3),
+        q_concordance = signif(q_concordance, 3),
+        direction_profile,
+        rg = round(rg, 2),
+        rg_ci = ifelse(
+          is.finite(rg_ci_lower),
+          sprintf("[%.2f, %.2f]", rg_ci_lower, rg_ci_upper), ""
+        ),
+        direction_check
+      ),
+    caption = paste0(
+      "Every pair of tier low or above, by tier then |phi_traits| (green high, ",
+      "orange medium, red low). Links are high and medium. `locus_status` is ",
+      "`too_few_loci` when n_loci_shared < ", min_shared_loci_link,
+      " or n_eff_loci < ", min_eff_loci, "; otherwise `agree` when alignment >= ",
+      min_alignment, " and q_concordance <= ", fdr_threshold, ", else `disagree`. ",
+      "`top_traits` are the background traits carrying phi. `rg` and ",
+      "`direction_check` come from the traits' own allele effects (links only)."
+    ),
+    tier_col = "tier"
+  ))
+  linked_pairs <- links(x)
+  if (nrow(linked_pairs) > 0) {
+    print(knitr::kable(
+      linked_pairs |>
+        dplyr::mutate(
+          trait_pair = paste(trait_name_a, "~", trait_name_b),
+          profile_vs_rg = dplyr::coalesce(direction_check, "no call")
+        ) |>
+        dplyr::count(trait_pair, direction_profile, profile_vs_rg) |>
+        tidyr::pivot_wider(names_from = profile_vs_rg, values_from = n, values_fill = 0),
+      caption = paste0(
+        "Links per trait pair by profile direction, and whether `rg` (where it ",
+        "calls a direction) agrees."
+      ),
+      row.names = FALSE
+    ))
+  }
+} else {
+  cat("No program pair reached the low tier.\n")
+}
+if (is.finite(x$q_floor)) {
+  cat(sprintf(paste0(
+    "\n\nWith n_perm = %d, a locus permutation p-value cannot fall below 1/%d; ",
+    "after BH correction across all %d scored pairs, the pairs at that floor have ",
+    "q = %.3g.\n\n"
+  ), as.integer(n_perm), as.integer(n_perm) + 1L, sum(is.finite(x$pairs$q_concordance)), x$q_floor))
+}
+```
+
+## Step 4: Program families
+
+Links are grouped into **multi-trait families**: programs are nodes, links are
+edges weighted by `|phi_traits|`, and families are the graph's communities
+(Louvain modularity, `build_program_families()`). A program with no link
+belongs to no family. With `mutual_best: true`, a link is kept only when each
+of its programs is the other's closest partner (highest `|phi_traits|`) in the
+other's trait, so a family tends to hold one program per trait (this run:
+`mutual_best = ` `r mutual_best`).
+
+Each family is described by the loci its programs claim as high-confidence
+members, on GPMap's shared locus numbering: `n_core_loci` are claimed by every
+member and `n_union_loci` by any. Family direction is counted from its links
+(`n_rg_*`).
+
+```{r step4-families, results='asis'}
+fam <- families(x)
+if (nrow(fam) > 0) {
+  cat(sprintf(
+    "\n%d families from %d linked programs (%d programs have no link); modularity %.2f.\n\n",
+    nrow(fam), nrow(x$nodes), x$n_unlinked, x$modularity
+  ))
+  print(knitr::kable(
+    fam |>
+      dplyr::mutate(mean_phi = round(mean_phi, 2)),
+    caption = paste0(
+      "Per-family metrics. `mean_phi` is the mean profile congruence of the ",
+      "family's links and `n_tier_*` their tiers; `n_rg_*` count links by ",
+      "allele-effect direction (links with no `rg` estimate count in none); ",
+      "`n_core_loci` / `n_union_loci` count loci claimed by every member and by ",
+      "any member."
+    ),
+    row.names = FALSE
+  ))
+} else {
+  cat("No program pairs were linked, so there are no families.\n")
+}
+```
+
+```{r step4-network, fig.height = 8, fig.width = 10, echo=FALSE}
+if (nrow(fam) > 0) {
+  plot_families(x)
+}
+```
+
+Each node is one program, coloured by trait and labelled with its program
+number; shaded hulls are the families. Edge width is `|phi_traits|`, the
+strength of the shared profile; edge colour is the link's direction -- from
+`rg` where it calls one (solid), otherwise from the sign of the profile
+congruence (dashed). Programs with no link are not drawn.
+
+## Step 5: Do families recover the same biology?
+
+Annotations play no part in forming a link, so agreement here is
+**independent corroboration** rather than a restatement of the same evidence.
+For each family, the high-confidence SNPs of its programs in each trait are
+pooled and enriched separately for trait categories and tissues (one-sided
+Fisher test against the rest of that trait's candidate SNPs,
+`enrich_snp_set()`), and for Reactome and KEGG pathways (through the SNPs'
+colocalizing QTL genes, `enrich_snp_set_pathways()`). If the traits of
+one family independently surface the same category, tissue or pathway, the
+family has support beyond the loadings that created it; if they surface
+nothing in common, it rests on the loadings alone.
+
+One caveat: a SNP set holding a large share of its trait's SNPs is being
+compared against a background that is largely itself, so "none" for a dominant
+program is expected rather than informative.
+
+```{r step5-biology, results='asis'}
+biology <- annotation(x, "summary")
+if (nrow(biology) > 0) {
+  print(knitr::kable(
+    biology |>
+      dplyr::transmute(
+        family, trait = trait_name, programs, n_snps,
+        categories = gsub("; ", "<br>", categories, fixed = TRUE),
+        tissues = gsub("; ", "<br>", tissues, fixed = TRUE),
+        reactome, kegg
+      ),
+    caption = paste0(
+      "Trait-category, tissue and pathway enrichment of each family's ",
+      "high-confidence SNPs, pooled per trait and computed against that trait's ",
+      "own SNP universe (pathways through the SNPs' colocalizing QTL genes; top ",
+      "Reactome and KEGG term). Matching entries across a family's traits are ",
+      "held-out support for the family."
+    ),
+    row.names = FALSE,
+    escape = FALSE
+  ))
+} else {
+  cat("No families to annotate.\n")
+}
+```
+
+## Interpretation notes
+
+- **Profile first, loci second.** A link says two programs are driven by the
+  same background traits in the same proportions (`phi_traits`); `alignment`
+  adds whether the same SNPs carry it, where the traits share loci at all.
+  Two traits that share few fine-mapped loci (T2D shares 36–70 with each
+  partner here) can still share programs; their links are usually
+  `too_few_loci`.
+- **`too_few_loci` and `disagree` are different.** The first means the loci
+  cannot check the profile match; the second means they were checked and the
+  shared SNPs do not carry both programs, so a strong profile match is
+  demoted to low.
+- **Read `n_eff_traits` and `top_traits`.** A high congruence carried by one
+  or two traits is a narrower claim -- often "these programs both carry the
+  same lipid fraction" -- than one carried by dozens. Near-duplicate traits
+  each count separately, so check the names, not just the number. Neither is
+  used to gate.
+- **Shared loci with different biology** (weak profile, loci agree, tier low)
+  usually means large pleiotropic loci that many programs touch, not a shared
+  program.
+- **The profile sign is a direction.** Each trait's SNPs are oriented to its
+  own risk allele, so antagonism mirrors the profile (\(\phi < 0\)). `rg`, from
+  the traits' own allele effects, checks it where enough loci are shared; a
+  `direction_check` of `conflict` is worth inspecting.
+- **Cutoffs are coarse.** `phi_high` (0.80) was calibrated on replications
+  and simulations, but many genuinely shared programs still sit at
+  \(|\phi|\) 0.4 to 0.6, below any cutoff that keeps false links rare;
+  `phi_low` (0.70) is a convention.
+- **The profile sign can flip for contrast programs.** A program whose SNP
+  loadings have mixed signs is oriented arbitrarily, so its \(\phi\) sign
+  can be wrong even when \(|\phi|\) is right; prefer `rg` for the direction
+  of such programs.
+- **Sample overlap is not corrected.** When the two target traits come from the
+  same cohort, their effect estimates share participants, which biases `rg`
+  away from the null. Treat rg magnitudes from same-cohort pairs as optimistic.
+- **Winner's curse.** Loci enter each trait's universe only by clearing that
+  trait's own significance and fine-mapping bar, so the shared set is doubly
+  selected and effect sizes are inflated.
+- **Restricted to confident programs.** Only programs of high or medium
+  confidence in their own trait are compared; Step 1 shows exactly which.
+
+
+The same tables and figures, without this vignette's case-specific text, come
+from `create_report(x)`.

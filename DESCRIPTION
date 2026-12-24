@@ -1,16 +1,49 @@
 Package: trait.genetic.decomposition
-Title: What the Package Does (One Line, Title Case)
-Version: 0.0.0.9000
+Title: Analyses for Trait Decomposition and Correspondence
+Version: 0.1.0.9000
 Authors@R: 
-    person("First", "Last", , "first.last@example.com", role = c("aut", "cre"))
-Description: What the package does (one paragraph).
-License: `use_mit_license()`, `use_gpl3_license()` or friends to pick a
-    license
-Encoding: UTF-8
-Roxygen: list(markdown = TRUE)
-RoxygenNote: 7.3.2
-Suggests: 
-    testthat (>= 3.0.0)
-Config/testthat/edition: 3
+    person("Andrew", "Elmore", , "andrew.elmore@bristol.ac.uk", role = c("aut", "cre"),
+           comment = c(ORCID = "0000-0003-0292-447X"))
+Description: Simulations, applied analyses and the method comparison behind
+    the Trait Decomposition and Correspondence (TDAC) method, which is
+    implemented in 'gpmapr'. Holds the trait simulators and their evaluation,
+    Monte Carlo standard error helpers, the analysis vignettes and manuscript
+    sources, the run scripts for the real-data fits, and a framework that runs
+    TDAC and other decomposition and clustering methods on the same loci and
+    scores them against published type 2 diabetes clusters.
+License: MIT + file LICENSE
 URL: https://github.com/andrew-e/trait.genetic.decomposition
 BugReports: https://github.com/andrew-e/trait.genetic.decomposition/issues
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 7.3.1
+Depends: 
+    R (>= 4.1.0),
+    gpmapr (>= 1.0.0)
+Imports: 
+    dplyr,
+    igraph,
+    stats,
+    utils,
+    yaml
+Suggests: 
+    cluster,
+    data.table,
+    devtools,
+    DiagrammeR,
+    GFA,
+    ggplot2,
+    ieugwasr,
+    irlba,
+    jsonlite,
+    knitr,
+    pkgload,
+    rmarkdown,
+    testthat (>= 3.1.7),
+    tidyr,
+    UpSetR,
+    withr
+Remotes: 
+    MRCIEU/gpmapr@feature/coloc-consistency,
+    jean997/GFA
+Config/testthat/edition: 3
